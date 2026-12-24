@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Pompes avant Insta</title>
+<style>
+:root{--piste:#c2412b;--craie:#fff;--encre:#1c0f0b;--ok:#ffd84a}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--piste);color:var(--craie);font:17px/1.45 -apple-system,system-ui,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+section{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:flex-end;gap:16px;padding:calc(24px + env(safe-area-inset-top)) 24px calc(28px + env(safe-area-inset-bottom))}
+section[hidden]{display:none}
+.nombre{font-weight:800;font-size:min(44vw,30vh);line-height:.85;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
+h1{margin:0;font-size:34px;line-height:1.08}
+p{margin:0;max-width:34em}
+button,a.bouton{display:block;width:100%;min-height:58px;padding:16px;border:0;border-radius:14px;background:var(--craie);color:var(--encre);font:inherit;font-weight:700;font-size:19px;text-align:center;text-decoration:none}
+button:disabled{opacity:.6}
+button:focus-visible,a:focus-visible{outline:4px solid var(--ok);outline-offset:3px}
+#scene{padding:0;background:var(--encre)}
+#video,#dessin{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#video.miroir,#dessin.miroir{transform:scaleX(-1)}
+#info{position:relative;display:flex;align-items:flex-end;gap:18px;padding:18px 24px calc(22px + env(safe-area-inset-bottom));background:var(--piste)}
+#info .nombre{font-size:104px}
+#consigne{font-weight:700;font-size:21px;line-height:1.2;padding-bottom:4px}
+#debut{overflow-y:auto}
+#debut>:first-child{margin-top:auto}
+.stats{display:flex;gap:28px}
+.stats b{display:block;font-size:26px;line-height:1.1;font-variant-numeric:tabular-nums}
+.stats span{font-size:14px}
+.rang{display:flex;gap:10px}
+.rang>*{flex:1}
+.second{background:transparent;color:var(--craie);box-shadow:inset 0 0 0 2px var(--craie)}
+.choix{min-height:48px;padding:10px 4px;font-size:17px}
+.choix[aria-pressed=true]{background:var(--ok);color:var(--encre);box-shadow:none}
+#ouvrir{background:var(--ok)}
+#finir{position:absolute;right:16px;top:calc(16px + env(safe-area-inset-top));width:auto;min-height:48px;padding:10px 20px}
+#chrono{position:absolute;left:20px;top:calc(16px + env(safe-area-inset-top));font-weight:800;font-size:40px;line-height:48px;font-variant-numeric:tabular-nums}
+#erreur{font-weight:700}
+#erreur:empty{display:none}
+</style>
+</head>
+<body>
+
+<section id="debut">
+  <div class="nombre" id="solde">0</div>
+  <h1 id="titre"></h1>
+  <div class="stats">
+    <div><b id="sJour">0</b><span>pompes aujourd’hui</span></div>
+    <div><b id="sSerie">0</b><span>jours d’affilée</span></div>
+    <div><b id="sRecord">0</b><span>record en 60&nbsp;s</span></div>
+  </div>
+  <p id="erreur" role="alert"></p>
+  <div id="depense">
+    <div class="rang" id="choix" style="margin-bottom:10px"></div>
+    <button id="ouvrir"></button>
+  </div>
+  <div class="rang">
+    <button class="go" data-mode="libre">Pompes</button>
+    <button class="go second" data-mode="60s">60 secondes</button>
+  </div>
+  <p style="font-size:15px">Téléphone au sol contre un mur, à 2 m environ. Toi de profil, des mains aux genoux dans l’image.</p>
+</section>
+
+<section id="scene" hidden>
+  <video id="video" playsinline muted></video>
+  <canvas id="dessin"></canvas>
+  <div id="chrono"></div>
+  <button id="finir">Terminer</button>
+  <div id="info"><div class="nombre" id="compte">0</div><div id="consigne" aria-live="polite"></div></div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js" crossorigin="anonymous"></script>
+<script>
+// ---------- Réglages ----------
+// Secondes d'Instagram gagnées par pompe ; modifiable dans l'adresse : ?secondes=60
+const n = parseInt(new URLSearchParams(location.search).get('secondes'), 10);
+const SECONDES_PAR_POMPE = n >= 5 && n <= 600 ? n : 30;
+const RACCOURCI = 'InstaOK';   // nom exact du raccourci iPhone qui débloque
+
+const BRAS_TENDU = 150;  // angle du coude (degrés) en haut
+const BRAS_PLIE  = 105;  // angle du coude en bas ; baisse-le pour être plus sévère
+
+// ---------- Comptage : reçoit les 33 points du corps, en pixels ----------
+const angle = (a, b, c) => {
+  const u = Math.atan2(a.y - b.y, a.x - b.x), v = Math.atan2(c.y - b.y, c.x - b.x);
+  const d = Math.abs(u - v) * 180 / Math.PI;
+  return d > 180 ? 360 - d : d;
+};
+const COTES = [[11, 13, 15, 23, 25], [12, 14, 16, 24, 26]]; // épaule, coude, poignet, hanche, genou
+
+function creerCompteur() {
+  let phase = null, hauteurHaut = 0, instantBas = 0, vuA = 0, total = 0;
+  const perdu = (t, consigne) => {
+    if (t - vuA > 1500) phase = null;      // sorti de position : on repart d'en haut
+    return { total, consigne };
+  };
+  return (pts, t) => {
+    if (!pts) return perdu(t, 'Je ne te vois pas');
+    const vis = c => Math.min(...c.map(i => pts[i].visibility ?? 0));
+    const cote = vis(COTES[0]) >= vis(COTES[1]) ? COTES[0] : COTES[1];
+    if (vis(cote) < 0.4) return perdu(t, 'Recule : je dois voir des mains aux genoux');
+
+    const [epaule, coude, poignet, hanche, genou] = cote.map(i => pts[i]);
+    const torse = Math.hypot(epaule.x - hanche.x, epaule.y - hanche.y);
+    const pente = Math.atan2(Math.abs(epaule.y - hanche.y), Math.abs(epaule.x - hanche.x)) * 180 / Math.PI;
+    const hauteur = (poignet.y - epaule.y) / torse;   // épaules au-dessus des mains
+
+    if (pente > 40 || hauteur < 0.1) return perdu(t, 'Mets-toi en position de pompe, de profil');
+    if (angle(epaule, hanche, genou) < 135) return perdu(t, 'Garde le dos et les hanches alignés');
+    vuA = t;
+
+    const bras = angle(epaule, coude, poignet);
+    if (bras > BRAS_TENDU) {
+      if (phase === 'bas' && t - instantBas > 250) total++;
+      if (phase !== 'haut') hauteurHaut = 0;
+      phase = 'haut';
+      hauteurHaut = Math.max(hauteurHaut, hauteur);
+      return { total, consigne: 'Descends' };
+    }
+    if (phase === 'haut' && bras < BRAS_PLIE && hauteur < hauteurHaut * 0.75) {
+      phase = 'bas'; instantBas = t;
+    }
+    if (phase === null) return { total, consigne: 'Tends les bras pour commencer' };
+    return { total, consigne: phase === 'bas' ? 'Remonte' : 'Plus bas' };
+  };
+}
+
+// ---------- Interface ----------
+const $ = id => document.getElementById(id);
+const montrer = id => ['debut', 'scene'].forEach(s => $(s).hidden = s !== id);
+const video = $('video'), dessin = $('dessin'), ctx = dessin.getContext('2d');
+let pose, flux, veille, compteur, affiche = 0, session = 0, mode, finChrono;
+
+// ---------- Réserve de minutes et statistiques (gardées sur ce téléphone) ----------
+const z = n => String(n).padStart(2, '0');
+const jour = (decalage = 0) => {
+  const d = new Date(); d.setDate(d.getDate() + decalage);
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`;
+};
+let etat = { solde: 0, finAcces: 0, record: 0, serie: 0, dernier: '', pompesJour: 0 };
+try { etat = { ...etat, ...JSON.parse(localStorage.getItem('pompes') || '{}') }; } catch {}
+const garder = () => { try { localStorage.setItem('pompes', JSON.stringify(etat)); } catch {} };
+
+function crediter(nb) {
+  if (etat.dernier !== jour()) {
+    etat.serie = etat.dernier === jour(-1) ? etat.serie + 1 : 1;
+    etat.dernier = jour();
+    etat.pompesJour = 0;
+  }
+  etat.pompesJour += nb;
+  etat.solde += nb * SECONDES_PAR_POMPE / 60;   // en minutes
+  garder();
+}
+
+let voulu = 10;
+function accueil() {
+  const actif = etat.finAcces > Date.now();
+  const entier = Math.floor(etat.solde + 1e-6);   // on dépense par minutes entières
+  const texte = etat.solde.toLocaleString('fr-FR', { maximumFractionDigits: 1 });
+  $('solde').textContent = texte;
+  $('solde').style.fontSize = texte.length > 3 ? 'min(30vw,30vh)' : '';
+  $('titre').textContent = actif
+    ? `minutes en réserve. Instagram est ouvert jusqu’à ${new Date(etat.finAcces).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`
+    : etat.solde ? `minute${etat.solde >= 2 ? 's' : ''} d’Instagram en réserve` : `minute. Une pompe = ${SECONDES_PAR_POMPE} s d’Instagram`;
+  $('sJour').textContent = etat.dernier === jour() ? etat.pompesJour : 0;
+  $('sSerie').textContent = etat.dernier >= jour(-1) ? etat.serie : 0;
+  $('sRecord').textContent = etat.record;
+  $('depense').hidden = entier < 1;
+  const options = [...new Set([5, 10, 15, entier].filter(m => m <= entier))].slice(0, 4);
+  if (!options.includes(voulu)) voulu = options.filter(m => m <= voulu).pop() ?? options[0];
+  $('choix').replaceChildren(...options.map(m => {
+    const b = document.createElement('button');
+    b.className = 'choix second';
+    b.textContent = m === entier ? `Tout (${m})` : `${m} min`;
+    b.setAttribute('aria-pressed', m === voulu);
+    b.onclick = () => { voulu = m; accueil(); };
+    return b;
+  }));
+  $('ouvrir').textContent = `Ouvrir Instagram, ${voulu} min`;
+  montrer('debut');
+}
+
+const dire = texte => {
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const s = new SpeechSynthesisUtterance(texte);
+  s.lang = 'fr-FR';
+  speechSynthesis.speak(s);
+};
+
+function arreter() {
+  session++;
+  flux?.getTracks().forEach(p => p.stop());
+  flux = null;
+  video.srcObject = null;
+  veille?.release().catch(() => {});
+  veille = null;
+}
+
+function tracer(pts) {
+  ctx.clearRect(0, 0, dessin.width, dessin.height);
+  if (!pts) return;
+  ctx.lineWidth = dessin.width / 90;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#ffd84a';
+  for (const [a, b] of [[11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 25], [24, 26], [25, 27], [26, 28]]) {
+    if (Math.min(pts[a].visibility, pts[b].visibility) < 0.4) continue;
+    ctx.beginPath(); ctx.moveTo(pts[a].x, pts[a].y); ctx.lineTo(pts[b].x, pts[b].y); ctx.stroke();
+  }
+}
+
+function resultat(r) {
+  if (!flux) return;
+  const L = dessin.width, H = dessin.height;
+  const pts = r.poseLandmarks?.map(p => ({ x: p.x * L, y: p.y * H, visibility: p.visibility }));
+  tracer(pts);
+  const { total, consigne } = compteur(pts, performance.now());
+  if ($('consigne').textContent !== consigne) $('consigne').textContent = consigne;
+  if (total !== affiche) {
+    crediter(total - affiche);   // chaque pompe est créditée tout de suite
+    affiche = total;
+    $('compte').textContent = total;
+    dire(String(total));
+  }
+  if (mode === '60s') {          // le chrono part quand tu es en place, bras tendus
+    if (!finChrono && consigne === 'Descends') { finChrono = performance.now() + 60000; dire('Partez'); }
+    const reste = finChrono ? Math.max(0, Math.ceil((finChrono - performance.now()) / 1000)) : 60;
+    $('chrono').textContent = reste;
+    if (!reste) terminer();
+  }
+}
+
+function terminer() {
+  if (mode === '60s' && finChrono && performance.now() >= finChrono && affiche > etat.record) {
+    etat.record = affiche; garder();
+  }
+  dire(`${affiche} pompe${affiche > 1 ? 's' : ''}`);
+  arreter();
+  accueil();
+}
+$('finir').onclick = terminer;
+
+async function chargerPose() {
+  if (pose) return;
+  if (!window.Pose) throw new Error('reseau');
+  const p = new Pose({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${f}` });
+  p.setOptions({ modelComplexity: 1, smoothLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+  p.onResults(resultat);
+  await p.initialize();
+  pose = p;
+}
+
+for (const bouton of document.querySelectorAll('.go')) bouton.onclick = async () => {
+  const texte = bouton.textContent;
+  mode = bouton.dataset.mode;
+  $('erreur').textContent = '';
+  document.querySelectorAll('.go').forEach(b => b.disabled = true);
+  bouton.textContent = 'Chargement…';
+  dire(' ');  // iOS n'autorise la voix qu'après un premier appel sur un toucher
+  const moi = ++session;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('camera');
+    const f = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    if (moi !== session) { f.getTracks().forEach(p => p.stop()); return; }
+    flux = f;
+    await chargerPose();
+    if (moi !== session) return;
+    video.srcObject = flux;
+    await video.play();
+    video.classList.add('miroir'); dessin.classList.add('miroir');
+    pose.reset();
+    compteur = creerCompteur();
+    affiche = 0; finChrono = 0;
+    $('chrono').textContent = mode === '60s' ? 60 : '';
+    $('compte').textContent = 0;
+    $('consigne').textContent = 'Mets-toi en position';
+    montrer('scene');
+    navigator.wakeLock?.request('screen').then(v => { if (moi === session) veille = v; else v.release(); }).catch(() => {});
+    boucle(moi);
+  } catch (e) {
+    console.error(e);
+    if (moi === session) arreter();
+    $('erreur').textContent =
+      e.name === 'NotAllowedError' ? 'La caméra est refusée. Autorise-la pour ce site dans les réglages de Safari.' :
+      e.message === 'camera' || e.name === 'NotFoundError' ? 'Aucune caméra accessible. Ouvre cette page dans Safari, avec une adresse en https.' :
+      'Le chargement a échoué. Vérifie ta connexion et recharge la page.';
+  } finally {
+    document.querySelectorAll('.go').forEach(b => b.disabled = false);
+    bouton.textContent = texte;
+  }
+};
+
+async function boucle(moi) {
+  while (moi === session && flux) {
+    if (video.readyState >= 2 && video.videoWidth) {
+      if (dessin.width !== video.videoWidth || dessin.height !== video.videoHeight) {
+        dessin.width = video.videoWidth; dessin.height = video.videoHeight;
+      }
+      try { await pose.send({ image: video }); }
+      catch (e) {
+        console.error(e);
+        if (moi !== session) return;
+        pose = null; arreter(); accueil();
+        $('erreur').textContent = 'L’analyse s’est arrêtée. Relance la caméra.';
+        return;
+      }
+    }
+    await new Promise(requestAnimationFrame);
+  }
+}
+
+// Quitter la page arrête la caméra ; les pompes déjà comptées restent créditées
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (flux) { arreter(); accueil(); } }
+  else if (!flux && $('scene').hidden) accueil();
+});
+
+// Débloque : retire les minutes et envoie l'heure de fin (AAAAMMJJHHMM) au raccourci
+$('ouvrir').onclick = () => {
+  if (voulu < 1 || voulu > etat.solde + 1e-6) return;
+  etat.solde = Math.max(0, etat.solde - voulu);
+  // arrondi à la minute suivante, car le raccourci compare des minutes
+  etat.finAcces = Math.ceil((Math.max(Date.now(), etat.finAcces) + voulu * 60000) / 60000) * 60000;
+  garder();
+  const d = new Date(etat.finAcces);
+  const fin = `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}${z(d.getHours())}${z(d.getMinutes())}`;
+  accueil();
+  location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(RACCOURCI)}&input=text&text=${fin}`;
+};
+
+accueil();
+</script>
+</body>
+</html>
